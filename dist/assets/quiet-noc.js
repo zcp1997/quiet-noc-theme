@@ -41,6 +41,7 @@ const state = {
   latencyRetryAt: 0,
   detail: {
     tab: 'resources',
+    specsOpen: false,
     hours: { resources: 6, latency: 6 },
     key: '',
     loading: false,
@@ -703,11 +704,12 @@ function detailRanges(tab) {
   const ranges = DETAIL_RANGES.filter(([h]) => h <= cap);
   return ranges.length ? ranges : DETAIL_RANGES.slice(0, 1);
 }
-function shortTime(sec, hours) {
-  const opts = hours > 24
-    ? { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }
-    : { hour: '2-digit', minute: '2-digit', hour12: false };
-  return new Date(sec * 1000).toLocaleString('zh-CN', opts);
+const clockOptions = { hour: '2-digit', minute: '2-digit', hour12: false };
+const chartClock = new Intl.DateTimeFormat('zh-CN', clockOptions);
+const chartDate = new Intl.DateTimeFormat('zh-CN', { ...clockOptions, month: '2-digit', day: '2-digit' });
+function shortTime(sec, hours, seconds = false) {
+  const time = (hours >= 24 ? chartDate : chartClock).format(sec * 1000);
+  return seconds ? `${time}:${String(Math.floor(sec) % 60).padStart(2, '0')}` : time;
 }
 // Round a ceiling up to 1, 2, 2.5 or 5 of its decade so axis labels read cleanly.
 function niceCeil(v) {
@@ -748,10 +750,10 @@ function detailLiveInner(node) {
   const cpu = Number(m?.cpu || 0), mem = ratio(m?.mem_used, memTotal), disk = ratio(m?.disk_used, diskTotal);
   const none = '—';
   const load = (m?.load || []).map(v => Number(v || 0).toFixed(2));
-  const swap = swapTotal ? `swap ${m ? bytes(m.swap_used || 0) : none}` : 'swap 未启用';
+  const swap = swapTotal ? `Swap ${m ? bytes(m.swap_used || 0) : none} / ${bytes(swapTotal)}` : 'Swap 未启用';
   return [
     liveCell(`CPU ${node.cpu_cores || 0} 核`, m ? pct(cpu) : none, { meter: m ? cpu : 0, tone: m ? metricClass(cpu) : '', foot: `负载 ${load.length ? load.join(' / ') : none}`, title: 'Load Average · 1 / 5 / 15 分钟' }),
-    liveCell('内存', m ? pct(mem) : none, { meter: m ? mem : 0, tone: m ? metricClass(mem) : '', foot: `${m ? bytes(m.mem_used, 2) : none} / ${bytes(memTotal, 2)} · ${swap}`, title: swapTotal ? `swap 总量 ${bytes(swapTotal)}` : '' }),
+    liveCell('内存', m ? pct(mem) : none, { meter: m ? mem : 0, tone: m ? metricClass(mem) : '', foot: `${m ? bytes(m.mem_used, 2) : none} / ${bytes(memTotal, 2)}`, title: swap }),
     liveCell('硬盘', m ? pct(disk) : none, { meter: m ? disk : 0, tone: m ? metricClass(disk) : '', foot: `${m ? bytes(m.disk_used, 2) : none} / ${bytes(diskTotal, 2)}` }),
     liveCell('下载', m ? rate(m.net_rx) : none, { foot: `今日 ${bytes(node.day_rx || 0)}` }),
     liveCell('上传', m ? rate(m.net_tx) : none, { foot: `今日 ${bytes(node.day_tx || 0)}` }),
@@ -767,6 +769,14 @@ function specGroup(title, rows) {
   const body = rows.join('');
   return body ? `<section class="spec-group"><h3>${escapeHtml(title)}</h3><dl>${body}</dl></section>` : '';
 }
+function detailSummaryInner(node) {
+  const quota = trafficPercent(node);
+  const tone = quota >= 95 ? 'danger' : quota >= 80 ? 'warn' : '';
+  const usage = Number(node.traffic_limit) > 0
+    ? `<span class="spec-quota ${tone}">流量已用 ${formatNumber(quota, 1)}%</span>` : '';
+  return `<span class="spec-toggle">规格与账单${icon('arrowLeft')}</span>
+    <span class="spec-highlights">${usage}${billingMeta(node)}</span>`;
+}
 function detailSpecsInner(node) {
   const pair = (rx, tx) => `↓ ${bytes(rx || 0)} · ↑ ${bytes(tx || 0)}`;
   const limit = Number(node.traffic_limit || 0);
@@ -776,6 +786,8 @@ function detailSpecsInner(node) {
   const remain = remainingValueCNY(node);
   const virt = node.virt && node.virt !== 'none' ? String(node.virt).toUpperCase() : '';
   const address = [node.ipv4 || node.ip, node.ipv6].filter(Boolean).join(' · ');
+  const swapTotal = Number(node.swap_total || node.metrics?.swap_total || 0);
+  const swapUsed = node.online && node.metrics?.swap_used != null ? `${bytes(node.metrics.swap_used)} / ` : '';
   return [
     specGroup('系统', [
       specRow('发行版', shortOS(node.os), { title: node.os }),
@@ -787,14 +799,14 @@ function detailSpecsInner(node) {
     specGroup('硬件', [
       specRow('CPU', node.cpu_name ? `${cpuName(node.cpu_name)} × ${node.cpu_cores || 0}` : `${node.cpu_cores || 0} 核`),
       specRow('内存', bytes(node.mem_total || 0)),
-      specRow('Swap', Number(node.swap_total || 0) > 0 ? bytes(node.swap_total) : '未启用'),
+      specRow('Swap', swapTotal ? swapUsed + bytes(swapTotal) : '未启用'),
       specRow('硬盘', bytes(node.disk_total || 0)),
     ]),
     specGroup('流量', [
       specRow('今日', pair(node.day_rx, node.day_tx)),
       specRow('本月', pair(node.month_rx, node.month_tx)),
       specRow('累计', pair(node.total_rx, node.total_tx)),
-      limit > 0 ? specRow('配额', `${bytes(monthUsage(node))} / ${bytes(limit)} · ${formatNumber(quota, quota < 10 ? 1 : 0)}%`, { tone: quota >= 95 ? 'danger' : quota >= 80 ? 'warn' : '', title: `计量方式：${mode}` }) : '',
+      limit > 0 ? specRow('配额', `${bytes(monthUsage(node))} / ${bytes(limit)} · ${formatNumber(quota, 1)}%`, { tone: quota >= 95 ? 'danger' : quota >= 80 ? 'warn' : '', title: `计量方式：${mode}` }) : '',
       Number(node.traffic_reset_day || 0) > 0 ? specRow('重置', `每月 ${node.traffic_reset_day} 日`) : '',
     ]),
     specGroup('账单', [
@@ -808,8 +820,8 @@ function detailSpecsInner(node) {
 // ---- detail charts ----
 // One renderer for every history panel. A model is
 //   { id, name, rows: [{ts, ...}], step, start, end, hours, height,
-//     yMin, yMax, scale?, yFormat, series: [{ get, band?, tone }], drops?, idle, at }
-// where `idle` is the header shown at rest and `at(row)` the header while the
+//     yMin, yMax, scale?, yFormat, series: [{ get, band?, tone }], drops?, summary?, at }
+// where `summary` stays visible and `at(row)` replaces the time axis while the
 // pointer is over that row's time. Every panel on the page shares one window,
 // so one pointer position maps to the same moment in all of them.
 function seriesRuns(rows, get, step) {
@@ -828,12 +840,15 @@ function seriesRuns(rows, get, step) {
 // `scale: 'sqrt'` compresses the top of the axis: network bursts can sit far
 // above the mean, and on a linear axis the means would flatten into the floor.
 const scaleFn = (model) => model.scale === 'sqrt' ? v => Math.sqrt(Math.max(0, v)) : v => v;
-function chartPaths(model) {
-  const { rows, step, start, end, height: h } = model;
+function chartYScale(model) {
   const f = scaleFn(model);
   const lo = f(model.yMin || 0), span = Math.max(1e-9, f(model.yMax) - lo);
+  return value => (model.height - 1 - clamp((f(value) - lo) / span, 0, 1) * (model.height - 2)).toFixed(1);
+}
+function chartPaths(model) {
+  const { rows, step, start, end, height: h } = model;
   const x = ts => ((ts - start) / (end - start) * CHART_W).toFixed(1);
-  const y = v => (h - 1 - Math.min(1, Math.max(0, (f(v) - lo) / span)) * (h - 2)).toFixed(1);
+  const y = model.y;
   let bands = '', lines = '';
   for (const s of model.series) {
     for (const run of seriesRuns(rows, s.get, step)) {
@@ -850,65 +865,113 @@ function chartPaths(model) {
   const drops = (model.drops || []).map(r => `M${x(r.ts)},${h}V${h - 6}`).join('');
   return `${bands}${lines}${drops ? `<path class="c-drop" d="${drops}"/>` : ''}`;
 }
-function chartPanel(model) {
+function chartBody(model) {
+  model.y = chartYScale(model);
   state.chartRegistry.set(model.id, model);
   const h = model.height, yMin = model.yMin || 0;
   // The middle label is the value drawn at half height, whatever the scale.
   const mid = model.scale === 'sqrt' ? ((Math.sqrt(yMin) + Math.sqrt(model.yMax)) / 2) ** 2 : (model.yMax + yMin) / 2;
-  const labels = [model.yMax, mid, yMin].map(v => `<span>${escapeHtml(model.yFormat(v))}</span>`).join('');
-  const midTs = (model.start + model.end) / 2;
-  return `<section class="chart-panel" data-chart="${model.id}">
-    <header class="chart-head"><span class="chart-name">${escapeHtml(model.name)}</span><span class="chart-read">${model.idle}</span></header>
-    <div class="chart-body">
-      <div class="chart-y" style="height:${h}px">${labels}</div>
-      <svg class="chart-svg" viewBox="0 0 ${CHART_W} ${h}" preserveAspectRatio="none" style="height:${h}px" aria-hidden="true">
-        <path class="c-grid" d="M0,0.5H${CHART_W}M0,${h / 2}H${CHART_W}M0,${h - 0.5}H${CHART_W}"/>
+  const labels = model.allTimeout ? '' : [model.yMax, mid, yMin].map(v => `<span>${escapeHtml(model.yFormat(v))}</span>`).join('');
+  const ticks = [0, .25, .5, .75, 1].map(f => {
+    const ts = model.start + f * (model.end - model.start);
+    return `<span>${escapeHtml(shortTime(ts, model.hours))}</span>`;
+  }).join('');
+  return `<div class="chart-body" style="--chart-height:${h}px;--samples:${model.rows.length}">
+    <div class="chart-y"${model.scale === 'sqrt' ? ' title="平方根刻度，便于同时查看低速和突发流量"' : ''}>${labels}</div>
+    <div class="chart-plot" tabindex="0" role="group" aria-label="${escapeHtml(model.name)}趋势，左右方向键查看读数，Esc 退出" aria-describedby="${model.id}-read">
+      <svg class="chart-svg" viewBox="0 0 ${CHART_W} ${h}" preserveAspectRatio="none" aria-hidden="true">
+        <path class="c-grid" d="M0,0.5H${CHART_W}M0,${h - 0.5}H${CHART_W}"/>
+        ${model.allTimeout ? '' : `<path class="c-grid mid" d="M0,${h / 2}H${CHART_W}"/>`}
         ${chartPaths(model)}
-        <line class="c-hover" x1="0" x2="0" y1="0" y2="${h}"/>
       </svg>
-      <div class="chart-x"><span>${escapeHtml(shortTime(model.start, model.hours))}</span><span>${escapeHtml(shortTime(midTs, model.hours))}</span><span>${escapeHtml(shortTime(model.end, model.hours))}</span></div>
+      ${model.allTimeout ? '<span class="chart-timeout">本时段探测均超时</span>' : ''}
+      <div class="chart-cursor">${model.series.map(s => `<i class="${s.tone}"></i>`).join('')}</div>
     </div>
+    <div class="chart-x">${ticks}</div>
+    <div class="chart-read" id="${model.id}-read"></div>
+  </div>`;
+}
+function chartPanel(model) {
+  return `<section class="chart-panel" data-chart="${model.id}">
+    <header class="chart-head"><h3>${escapeHtml(model.name)}</h3>${model.summary}</header>
+    ${chartBody(model)}
   </section>`;
 }
 function nearestRow(rows, ts, step) {
-  let best = null, dist = Infinity;
-  for (const r of rows) {
-    const d = Math.abs(r.ts + step / 2 - ts);
-    if (d < dist) { dist = d; best = r; }
+  if (!rows.length) return null;
+  // Series are sorted. Look up just the two neighbours on each pointer move.
+  let lo = 0, hi = rows.length - 1;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (rows[mid].ts < ts) lo = mid + 1; else hi = mid;
   }
-  return dist <= step ? best : null;
+  const left = rows[lo - 1], right = rows[lo];
+  const best = left && ts - left.ts <= right.ts - ts ? left : right;
+  // Buckets are plotted at their start. Leave gaps empty, including on hover.
+  const tolerance = best === rows.at(-1) && ts >= best.ts ? step : step / 2;
+  return Math.abs(best.ts - ts) <= tolerance ? best : null;
 }
-function syncCharts(ts) {
-  document.querySelectorAll('.chart-panel[data-chart]').forEach(panel => {
-    const model = state.chartRegistry.get(panel.dataset.chart);
-    const line = panel.querySelector('.c-hover'), read = panel.querySelector('.chart-read');
-    if (!model || !line || !read) return;
+function syncCharts(charts, ts) {
+  const { hours, step } = charts[0].model;
+  const time = ts === null ? '' : shortTime(ts, hours, step < 60);
+  charts.forEach(({ panel, model, cursor, read }) => {
+    panel.classList.toggle('inspecting', ts !== null);
     if (ts === null) {
-      line.style.opacity = '0';
-      read.innerHTML = model.idle;
-      read.classList.remove('is-hover');
+      read.textContent = '';
       return;
     }
-    const x = ((ts - model.start) / (model.end - model.start) * CHART_W).toFixed(1);
-    line.setAttribute('x1', x); line.setAttribute('x2', x); line.style.opacity = '1';
+    cursor.style.left = `${clamp((ts - model.start) / (model.end - model.start) * 100)}%`;
     const row = nearestRow(model.rows, ts, model.step);
-    read.innerHTML = `<time>${escapeHtml(shortTime(row ? row.ts : ts, model.hours))}</time>${row ? model.at(row) : '无数据'}`;
-    read.classList.add('is-hover');
+    model.series.forEach((s, i) => {
+      const dot = cursor.children[i], value = row && s.get(row);
+      dot.hidden = !Number.isFinite(value);
+      if (!dot.hidden) dot.style.top = `${model.y(value)}px`;
+    });
+    read.innerHTML = `<time>${escapeHtml(time)}</time>${row ? model.at(row) : '无数据'}`;
   });
 }
 function bindDetailCharts() {
-  document.querySelectorAll('.chart-panel[data-chart] .chart-svg').forEach(svg => {
-    const move = (e) => {
-      const model = state.chartRegistry.get(svg.closest('[data-chart]')?.dataset.chart);
-      const rect = svg.getBoundingClientRect();
-      if (!model || !rect.width) return;
-      const f = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      syncCharts(model.start + f * (model.end - model.start));
+  const charts = [...document.querySelectorAll('[data-chart]')].map(panel => ({
+    panel, model: state.chartRegistry.get(panel.dataset.chart),
+    plot: panel.querySelector('.chart-plot'), cursor: panel.querySelector('.chart-cursor'),
+    read: panel.querySelector('.chart-read'),
+  }));
+  let selected = null;
+  const select = ts => {
+    if (ts === selected) return;
+    selected = ts;
+    syncCharts(charts, ts);
+  };
+  charts.forEach(({ plot, read, model }) => {
+    const move = e => {
+      const rect = plot.getBoundingClientRect();
+      if (!rect.width) return;
+      const f = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+      const ts = model.start + f * (model.end - model.start);
+      select(nearestRow(model.rows, ts, model.step)?.ts ?? ts);
     };
-    svg.addEventListener('pointermove', move);
-    svg.addEventListener('pointerdown', move);
-    svg.addEventListener('pointerleave', () => syncCharts(null));
-    svg.addEventListener('pointercancel', () => syncCharts(null));
+    plot.addEventListener('pointermove', move);
+    plot.addEventListener('pointerdown', e => {
+      plot.focus({ preventScroll: true });
+      move(e);
+    });
+    plot.addEventListener('pointerleave', e => { if (e.pointerType !== 'touch') select(null); });
+    plot.addEventListener('pointercancel', () => select(null));
+    plot.addEventListener('focus', () => read.setAttribute('aria-live', 'polite'));
+    plot.addEventListener('blur', () => {
+      read.removeAttribute('aria-live');
+      select(null);
+    });
+    plot.addEventListener('keydown', e => {
+      if (e.key === 'Escape') return select(null);
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      const { rows } = model;
+      const next = e.key === 'ArrowLeft'
+        ? rows.findLast(r => selected === null || r.ts < selected)
+        : rows.find(r => selected === null || r.ts > selected);
+      if (next) select(next.ts);
+    });
   });
 }
 
@@ -943,18 +1006,19 @@ function availability(rows, step, start, end) {
   const covered = Math.max(1, end - from);
   const up = Math.max(0, 1 - down / covered) * 100;
   const segs = 48, width = (end - start) / segs;
+  const outageTime = seconds => seconds < 60 ? `${Math.ceil(seconds)} 秒` : duration(seconds);
   const cells = Array.from({ length: segs }, (_, i) => {
     const a = start + i * width, b = a + width;
     if (b <= from) return '<i class="nodata"></i>';
     const lost = spans.reduce((sum, [s, e]) => sum + Math.max(0, Math.min(b, e) - Math.max(a, s)), 0);
-    const label = `${shortTime(a, 25)} – ${shortTime(b, 25)}`;
+    const label = `${shortTime(a, 24, width < 120)} – ${shortTime(b, 24, width < 120)}`;
     return lost > 0
-      ? `<i class="down" style="--lost:${Math.min(1, lost / width).toFixed(2)}" title="${escapeHtml(`${label} · 中断 ${duration(lost)}`)}"></i>`
+      ? `<i class="down" style="--lost:${Math.min(1, lost / width).toFixed(2)}" title="${escapeHtml(`${label} · 中断 ${outageTime(lost)}`)}"></i>`
       : `<i title="${escapeHtml(`${label} · 正常`)}"></i>`;
   }).join('');
   const upText = up >= 100 ? '100%' : `${(Math.floor(up * 100) / 100).toFixed(2)}%`;
   const summary = spans.length
-    ? `可用率 <strong class="${up < 99 ? 'danger' : 'warn'}">${upText}</strong><span class="avail-sep">·</span>中断 ${spans.length} 次，共 ${escapeHtml(duration(down))}`
+    ? `可用率 <strong class="${up < 99 ? 'danger' : 'warn'}">${upText}</strong><span class="avail-sep">·</span>中断 ${spans.length} 次，共 ${escapeHtml(outageTime(down))}`
     : `可用率 <strong>${upText}</strong>`;
   return `<div class="avail"><div class="avail-text">${summary}</div><div class="avail-strip">${cells}</div></div>`;
 }
@@ -962,6 +1026,13 @@ function availability(rows, step, start, end) {
 function historyWindow(hours) {
   const end = Math.floor((state.detail.fetchedAt || Date.now()) / 1000);
   return { start: end - hours * 3600, end, hours };
+}
+function resourceReading(node, field) {
+  const value = node.online ? node.metrics?.[field] : null;
+  if (value == null) return '—';
+  if (field === 'cpu') return pct(value);
+  if (field.endsWith('_used')) return bytes(value);
+  return formatNumber(value, 0);
 }
 function resourceHistory(node, data) {
   const hours = state.detail.hours.resources;
@@ -972,56 +1043,69 @@ function resourceHistory(node, data) {
   const num = (r, k) => Number(r[k] || 0);
   const m = node.online && node.metrics ? node.metrics : {};
   const last = rows[rows.length - 1];
-  const now = (k) => Number(m[k] ?? last[k] ?? 0);
+  const current = field => `<span data-reading="${field}">${resourceReading(node, field)}</span>`;
   // Means are weighted by the minutes each bucket holds, as the hub's own are.
   const avg = (get) => { let s = 0, w = 0; for (const r of rows) { const k = Number(r.minutes) || 1; s += get(r) * k; w += k; } return w ? s / w : 0; };
   const peak = (get) => rows.reduce((hi, r) => Math.max(hi, get(r)), 0);
-  const base = { ...win, rows, step, height: 104 };
-  const k1 = (t) => `<span class="k primary">${t}</span>`, k2 = (t) => `<span class="k secondary">${t}</span>`;
+  const base = { ...win, rows, step, height: 112 };
+  const stat = (label, value) => `<span class="chart-stat">${label} <b>${value}</b></span>`;
+  const key = (label, tone) => `<span class="series-key ${tone}">${label}</span>`;
+  const summary = (value, ...stats) => `<strong class="chart-value">${value}</strong><div class="chart-stats">${stats.join('')}</div>`;
+  const down = key('下载', 'primary'), up = key('上传', 'secondary');
+  const tcpKey = key('TCP', 'primary'), udpKey = key('UDP', 'secondary'), swap = key('Swap', 'secondary');
 
   const cpuOf = r => num(r, 'cpu'), cpuTop = r => Math.max(num(r, 'cpu'), num(r, 'cpu_max'));
   const cpuPeak = peak(cpuTop);
   const cpu = { ...base, id: 'c-cpu', name: 'CPU',
-    yMax: Math.min(100, Math.max(5, niceCeil(cpuPeak * 1.1))), yFormat: v => `${formatNumber(v, 0)}%`,
+    yMax: Math.min(100, Math.max(5, niceCeil(cpuPeak * 1.1))), yFormat: v => `${formatNumber(v, 1)}%`,
     series: [{ get: cpuOf, band: r => [cpuOf(r), cpuTop(r)], tone: 'primary' }],
-    idle: `当前 ${pct(now('cpu'))} · 平均 ${pct(avg(cpuOf))} · 峰值 ${pct(cpuPeak)}`,
-    at: r => `${pct(cpuOf(r))}${cpuTop(r) > cpuOf(r) ? ` · 峰 ${pct(cpuTop(r))}` : ''}` };
+    summary: summary(current('cpu'), stat('平均', pct(avg(cpuOf))), stat('峰值', pct(cpuPeak))),
+    at: r => `${pct(cpuOf(r))}${pct(cpuTop(r)) !== pct(cpuOf(r)) ? ` · 峰值 ${pct(cpuTop(r))}` : ''}` };
 
   const memTotal = Number(node.mem_total || m.mem_total || 0) || peak(r => num(r, 'mem_used')) * 1.2;
   const swapTotal = Number(node.swap_total || m.swap_total || 0);
   const memOf = r => num(r, 'mem_used');
-  const mem = { ...base, id: 'c-mem', name: '内存', yMax: memTotal || 1, yFormat: v => bytesShort(v),
+  const mem = { ...base, id: 'c-mem', name: '内存', yMax: Math.max(memTotal, peak(memOf), swapTotal ? peak(r => num(r, 'swap_used')) : 0, 1), yFormat: v => bytesShort(v),
     series: [{ get: memOf, tone: 'primary' }, ...(swapTotal ? [{ get: r => num(r, 'swap_used'), tone: 'secondary' }] : [])],
-    idle: `当前 ${bytes(now('mem_used'))} · 平均 ${bytes(avg(memOf))} · 峰值 ${bytes(peak(memOf))}${swapTotal ? ` · ${k2('swap')} ${bytes(now('swap_used'))}` : ''}`,
-    at: r => `${bytes(memOf(r))}${swapTotal ? ` · ${k2('swap')} ${bytes(num(r, 'swap_used'))}` : ''}` };
+    summary: summary(current('mem_used'), stat('平均', bytes(avg(memOf))), stat('峰值', bytes(peak(memOf))),
+      swapTotal ? stat(swap, current('swap_used')) : ''),
+    at: r => `${bytes(memOf(r))}${swapTotal ? ` · ${swap} ${bytes(num(r, 'swap_used'))}` : ''}` };
 
   const rx = r => num(r, 'net_rx'), tx = r => num(r, 'net_tx');
   const rxTop = r => Math.max(rx(r), num(r, 'net_rx_max')), txTop = r => Math.max(tx(r), num(r, 'net_tx_max'));
   const netMax = niceBytesCeil(Math.max(peak(r => Math.max(rxTop(r), txTop(r))), 1024) * 1.05);
   const net = { ...base, id: 'c-net', name: '网络', yMax: netMax, scale: 'sqrt', yFormat: v => `${bytesShort(v)}/s`,
     series: [{ get: rx, band: r => [rx(r), rxTop(r)], tone: 'primary' }, { get: tx, band: r => [tx(r), txTop(r)], tone: 'secondary' }],
-    idle: `${k1('↓')} 均 ${rate(avg(rx))} · 峰 ${rate(peak(rxTop))}<span class="read-gap"></span>${k2('↑')} 均 ${rate(avg(tx))} · 峰 ${rate(peak(txTop))}`,
-    at: r => `${k1('↓')} ${rate(rx(r))} · ${k2('↑')} ${rate(tx(r))}` };
+    summary: `<div class="chart-stats net-stats">${[[down, rx, rxTop], [up, tx, txTop]].map(([label, get, top]) =>
+      `<span>${label}${stat('均', rate(avg(get)))}${stat('峰', rate(peak(top)))}</span>`).join('')}</div>`,
+    at: r => `${down} ${rate(rx(r))} · ${up} ${rate(tx(r))}` };
 
   const diskTotal = Number(node.disk_total || m.disk_total || 0) || peak(r => num(r, 'disk_used')) * 1.2;
   const diskOf = r => num(r, 'disk_used');
   const firstDisk = rows.find(r => diskOf(r) > 0);
   const delta = firstDisk ? diskOf(last) - diskOf(firstDisk) : 0;
-  const disk = { ...base, id: 'c-disk', name: '硬盘', yMax: diskTotal || 1, yFormat: v => bytesShort(v),
+  // Keep gradual growth visible without magnifying a few writes into a spike.
+  const diskLow = Math.min(...rows.map(diskOf)), diskHigh = peak(diskOf);
+  const diskSpan = Math.max((diskHigh - diskLow) * 1.4, diskTotal * .05, 1);
+  const diskLimit = Math.max(diskTotal, diskHigh, 1);
+  const diskMin = Math.max(0, Math.min(diskLimit - diskSpan, (diskLow + diskHigh - diskSpan) / 2));
+  const disk = { ...base, id: 'c-disk', name: '硬盘',
+    yMin: diskMin, yMax: Math.min(diskLimit, diskMin + diskSpan), yFormat: bytesShort,
     series: [{ get: diskOf, tone: 'primary' }],
-    idle: `当前 ${bytes(now('disk_used'))} · 窗口内 ${delta >= 0 ? '+' : '−'}${bytes(Math.abs(delta))}`,
+    summary: summary(current('disk_used'), stat('期间变化', `${delta === 0 ? '' : delta > 0 ? '+' : '−'}${bytes(Math.abs(delta))}`)),
     at: r => bytes(diskOf(r)) };
 
   const tcp = r => num(r, 'tcp'), udp = r => num(r, 'udp');
   const conn = { ...base, id: 'c-conn', name: '连接', yMax: niceCeil(Math.max(10, peak(r => Math.max(tcp(r), udp(r))) * 1.15)), yFormat: v => formatNumber(v, 0),
     series: [{ get: tcp, tone: 'primary' }, { get: udp, tone: 'secondary' }],
-    idle: `${k1('TCP')} 当前 ${formatNumber(now('tcp'), 0)} · 峰值 ${formatNumber(peak(tcp), 0)}<span class="read-gap"></span>${k2('UDP')} 当前 ${formatNumber(now('udp'), 0)}`,
-    at: r => `${k1('TCP')} ${formatNumber(tcp(r), 0)} · ${k2('UDP')} ${formatNumber(udp(r), 0)}` };
+    summary: summary(`${tcpKey} ${current('tcp')}`, stat('TCP 峰值', formatNumber(peak(tcp), 0)),
+      stat(udpKey, current('udp'))),
+    at: r => `${tcpKey} ${formatNumber(tcp(r), 0)} · ${udpKey} ${formatNumber(udp(r), 0)}` };
 
   const procs = r => num(r, 'procs');
   const proc = { ...base, id: 'c-proc', name: '进程', yMax: niceCeil(Math.max(10, peak(procs) * 1.15)), yFormat: v => formatNumber(v, 0),
     series: [{ get: procs, tone: 'primary' }],
-    idle: `当前 ${formatNumber(now('procs'), 0)} · 平均 ${formatNumber(avg(procs), 0)} · 峰值 ${formatNumber(peak(procs), 0)}`,
+    summary: summary(current('procs'), stat('平均', formatNumber(avg(procs), 0)), stat('峰值', formatNumber(peak(procs), 0))),
     at: r => formatNumber(procs(r), 0) };
 
   return `${availability(rows, step, win.start, win.end)}<div class="chart-grid">${[cpu, mem, net, disk, conn, proc].map(chartPanel).join('')}</div>`;
@@ -1042,30 +1126,44 @@ function latencyHistory(data) {
   const hours = state.detail.hours.latency;
   const step = Number(data?.step) || 60;
   const win = historyWindow(hours);
-  const ms = v => v === null || v === undefined ? '—' : `${formatNumber(v, v < 10 ? 1 : 0)} ms`;
-  const stats = lines.map(laneStats);
-  const table = `<div class="lat-table-wrap"><table class="lat-table">
-    <thead><tr><th>线路</th><th>当前</th><th>平均</th><th>最低–最高</th><th>抖动</th><th>丢包</th></tr></thead>
-    <tbody>${lines.map((line, i) => {
-      const st = stats[i];
-      return `<tr><td>${escapeHtml(line.name)}</td><td class="${st.tone}">${st.latest === null ? '超时' : ms(st.latest)}</td><td>${ms(st.avg)}</td><td>${st.lo === null ? '—' : `${formatNumber(st.lo, 0)}–${formatNumber(st.hi, 0)} ms`}</td><td>${ms(st.jitter)}</td><td class="${st.lossTone}">${line.loss > 0 ? `${formatNumber(line.loss, line.loss < 1 ? 2 : 1)}%` : '—'}</td></tr>`;
-    }).join('')}</tbody></table></div>`;
-  const lanes = lines.map((line, i) => {
-    const st = stats[i];
+  const value = v => formatNumber(v, v < 10 ? 1 : 0);
+  const unit = '<span class="ms-unit">ms</span>';
+  const ms = v => v == null ? '—' : `${value(v)} ${unit}`;
+  const body = lines.map(line => {
+    const st = laneStats(line);
     // Each lane scales to its own line, with the same 20 ms floor the cards use,
     // so a steady 170 ms route and a steady 30 ms one both read as flat.
-    let lo = st.lo ?? 0, hi = st.hi ?? 20;
-    if (hi - lo < 20) { const mid = (lo + hi) / 2; lo = mid - 10; hi = mid + 10; }
-    const pad = (hi - lo) * 0.1;
+    const lo = st.lo ?? 0, hi = st.hi ?? 0;
+    const span = Math.max(20, (hi - lo) * 1.2);
+    const tick = niceCeil(span / 12);
+    const yMin = Math.max(0, Math.floor((lo + hi - span) / (2 * tick)) * tick);
+    const yMax = yMin + 2 * tick * Math.ceil(Math.max(span, hi - yMin) / (2 * tick));
     const rows = line.points;
-    return chartPanel({ ...win, id: `c-lat-${line.id}`, name: line.name, rows, step, height: 72,
-      yMin: Math.max(0, Math.floor(lo - pad)), yMax: Math.ceil(hi + pad), yFormat: v => `${formatNumber(v, 0)} ms`,
+    const model = { ...win, id: `c-lat-${line.id}`, name: line.name, rows, step, height: 88,
+      yMin, yMax, yFormat: v => `${value(v)} ms`, allTimeout: st.avg === null,
       series: [{ get: p => p.latency, band: p => p.band || [p.latency, p.latency], tone: 'primary' }],
       drops: rows.filter(p => p.loss > 0 || p.latency === null),
-      idle: `均 ${ms(st.avg)} · 抖动 ${ms(st.jitter)}${line.loss > 0 ? ` · <span class="${st.lossTone || 'muted'}">丢 ${formatNumber(line.loss, line.loss < 1 ? 2 : 1)}%</span>` : ''}`,
-      at: p => p.latency === null ? '<span class="danger">超时</span>' : `${ms(p.latency)}${p.band ? `（${p.band[0]}–${p.band[1]}）` : ''}${p.loss > 0 ? ` · <span class="danger">丢 ${p.loss}%</span>` : ''}` });
+      at: p => {
+        if (p.latency === null) return '<span class="danger">超时</span>';
+        const band = p.band ? `（${value(p.band[0])}–${value(p.band[1])}）` : '';
+        const drop = p.loss > 0 ? `<span class="danger">丢包 ${formatNumber(p.loss)}%</span>` : '';
+        return `${ms(p.latency)}${band} ${drop}`;
+      } };
+    const range = st.lo === null ? '—' : `${value(st.lo)}–${value(st.hi)} ${unit}`;
+    const loss = line.loss > 0 ? `${formatNumber(line.loss, line.loss < 1 ? 2 : 1)}%` : '—';
+    return `<tr data-chart="${model.id}">
+      <th scope="row">${escapeHtml(line.name)}</th>
+      <td class="lat-latest ${st.tone}">${st.latest === null ? '超时' : ms(st.latest)}</td>
+      <td class="lat-plot">${chartBody(model)}</td>
+      <td data-label="平均">${ms(st.avg)}</td>
+      <td data-label="最低–最高">${range}</td>
+      <td data-label="抖动">${ms(st.jitter)}</td>
+      <td data-label="丢包" class="${st.lossTone}">${loss}</td>
+    </tr>`;
   }).join('');
-  return `${table}<div class="lat-lanes">${lanes}</div>`;
+  return `<div class="lat-table-wrap"><table class="lat-table">
+    <thead><tr><th>线路</th><th>最新</th><th title="实线表示延迟，阴影表示波动范围，底部红线表示丢包或超时">延迟趋势</th><th>平均</th><th>最低–最高</th><th>抖动</th><th>丢包</th></tr></thead>
+    <tbody>${body}</tbody></table></div>`;
 }
 
 function detailTabs() {
@@ -1073,7 +1171,14 @@ function detailTabs() {
   const ranges = detailRanges(t);
   if (!ranges.some(([h]) => h === state.detail.hours[t])) state.detail.hours[t] = ranges[ranges.length - 1][0];
   const hours = state.detail.hours[t];
-  return `<div class="detail-controls"><div class="segmented"><button class="seg-btn ${t==='resources'?'active':''}" data-detail-tab="resources">资源</button><button class="seg-btn ${t==='latency'?'active':''}" data-detail-tab="latency">网络延迟</button></div><div class="segmented">${ranges.map(([h, label]) => `<button class="seg-btn ${hours===h?'active':''}" data-detail-hours="${h}">${label}</button>`).join('')}</div></div>`;
+  return `<div class="detail-controls">
+    <div class="detail-tabs" role="group" aria-label="历史指标">
+      <button aria-pressed="${t === 'resources'}" data-detail-tab="resources">资源</button>
+      <button aria-pressed="${t === 'latency'}" data-detail-tab="latency">网络延迟</button>
+    </div>
+    <div class="detail-ranges" role="group" aria-label="时间范围">${ranges.map(([h, label]) =>
+      `<button class="seg-btn" aria-pressed="${hours === h}" data-detail-hours="${h}">${label}</button>`).join('')}</div>
+  </div>`;
 }
 function detailHistoryBody(node) {
   let body = '<div class="chart-empty detail-no-data">正在读取历史数据…</div>';
@@ -1085,8 +1190,13 @@ function renderDetail(node) {
   return `<section class="detail-page">
     <div class="detail-nav"><button class="back-btn" data-home>${icon('arrowLeft')}<span>返回节点</span></button></div>
     <div class="detail-head">${detailHeadInner(node)}</div>
-    <div class="detail-live">${detailLiveInner(node)}</div>
-    <div class="detail-specs">${detailSpecsInner(node)}</div>
+    <div class="detail-overview">
+      <div class="detail-live">${detailLiveInner(node)}</div>
+      <details class="node-info"${state.detail.specsOpen ? ' open' : ''}>
+        <summary><span class="spec-summary">${detailSummaryInner(node)}</span></summary>
+        <div class="detail-specs">${detailSpecsInner(node)}</div>
+      </details>
+    </div>
     ${node.remark ? `<div class="detail-remark">${escapeHtml(node.remark).replace(/\n/g,'<br>')}</div>` : ''}
     <div class="detail-history">${detailHistoryBody(node)}</div>
   </section>`;
@@ -1097,8 +1207,13 @@ function renderDetailHistory() {
   const host = document.querySelector('.detail-history');
   const node = sortedNodes().find(n => Number(n.id) === Number(state.routeNodeId));
   if (!host || !node) return render();
+  const focused = document.activeElement?.dataset;
+  const control = focused?.detailTab ? `[data-detail-tab="${focused.detailTab}"]`
+    : focused?.detailHours ? `[data-detail-hours="${focused.detailHours}"]` : '';
   state.chartRegistry = new Map();
   host.innerHTML = detailHistoryBody(node);
+  if (state.detail.data || state.detail.error) host.style.removeProperty('min-height');
+  if (control) host.querySelector(control)?.focus({ preventScroll: true });
   bindDetailCharts();
 }
 
@@ -1261,11 +1376,17 @@ function patchDetailLive() {
   const page = document.querySelector('.detail-page');
   const node = sortedNodes().find(n => Number(n.id) === Number(state.routeNodeId));
   if (!page || !node) return false;
-  // The history section is not live: it redraws on its own schedule.
-  for (const [cls, inner] of [['detail-head', detailHeadInner], ['detail-live', detailLiveInner], ['detail-specs', detailSpecsInner]]) {
+  // Patch only the current readings. Trends and window statistics keep
+  // their own refresh schedule, so the cursor stays put across snapshots.
+  for (const el of page.querySelectorAll('[data-reading]')) {
+    const value = resourceReading(node, el.dataset.reading);
+    if (el.textContent !== value) morphNode(el.firstChild, document.createTextNode(value));
+  }
+  for (const [cls, inner] of [['detail-head', detailHeadInner], ['detail-live', detailLiveInner], ['spec-summary', detailSummaryInner], ['detail-specs', detailSpecsInner]]) {
     const current = page.querySelector(`.${cls}`);
     if (!current) continue;
-    const fresh = parseElement(`<div class="${cls}">${inner(node)}</div>`);
+    const tag = current.localName;
+    const fresh = parseElement(`<${tag} class="${cls}">${inner(node)}</${tag}>`);
     if (!fresh || !patchRoot(current, fresh)) return false;
   }
   document.title = `${node.name || ''} · ${state.me?.site_name || 'Monitor'}`;
@@ -1352,6 +1473,7 @@ function render() {
 }
 
 function bindGlobal() {
+  $('.node-info')?.addEventListener('toggle', e => { state.detail.specsOpen = e.target.open; });
   document.querySelectorAll('[data-home]').forEach(el => el.addEventListener('click', (e) => {
     e.preventDefault();
     goHome();
@@ -1407,6 +1529,12 @@ document.addEventListener('click', (e) => {
   // Re-picking the current choice does nothing, unless the last request failed.
   const same = retry || (tab ? tab.dataset.detailTab === state.detail.tab : Number(range.dataset.detailHours) === state.detail.hours[state.detail.tab]);
   if (same && !retry && (state.detail.data || state.detail.loading)) return;
+  // Keep the controls in place while the shorter loading state is on screen.
+  const host = $('.detail-history');
+  host.style.minHeight = `${host.offsetHeight}px`;
+  if (tab && host.getBoundingClientRect().top < $('.topbar').offsetHeight) {
+    host.scrollIntoView({ block: 'start' });
+  }
   if (tab) state.detail.tab = tab.dataset.detailTab;
   else if (range) state.detail.hours[state.detail.tab] = Number(range.dataset.detailHours);
   resetDetailData();
