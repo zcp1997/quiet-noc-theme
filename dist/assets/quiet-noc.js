@@ -9,14 +9,12 @@ const state = {
   payload: null,
   me: null,
   filter: 'ALL',
-  view: localStorage.getItem('quiet-noc-view') || 'grid',
-  theme: localStorage.getItem('quiet-noc-theme') || 'system',
+  view: readPref('quiet-noc-view', 'grid'),
+  theme: readPref('quiet-noc-theme', 'system'),
   rxSeries: [],
   txSeries: [],
-  nodeSeries: new Map(),
   statusChanged: new Set(),
   chartRegistry: new Map(),
-  chartSeq: 0,
   socket: null,
   reconnectTimer: null,
   lastUpdate: null,
@@ -51,6 +49,10 @@ const state = {
     refreshTimer: null,
   },
 };
+
+// Storage can be blocked (cookies off, some embedded views); preferences then last for the visit.
+function readPref(key, fallback) { try { return localStorage.getItem(key) || fallback; } catch { return fallback; } }
+function writePref(key, value) { try { localStorage.setItem(key, value); } catch {} }
 
 const $ = (s) => document.querySelector(s);
 const clamp = (n, min = 0, max = 100) => Math.max(min, Math.min(max, Number.isFinite(n) ? n : 0));
@@ -116,7 +118,7 @@ function shortCpuName(name = '') {
   if (!s) return '';
   s = s.replace(/\(R\)|\(TM\)/gi, '').replace(/\s+/g, ' ').trim();
   let m = s.match(/EPYC\s+([A-Z0-9-]+)/i);
-  if (m) return `EPYC ${m[1]}`;
+  if (m) return /^processor$/i.test(m[1]) ? 'EPYC' : `EPYC ${m[1]}`;
   m = s.match(/Ryzen\s+(?:Threadripper\s+)?(?:PRO\s+)?([3579]\s+[A-Z0-9-]+)/i);
   if (m) return `Ryzen ${m[1]}`;
   m = s.match(/Xeon\s+(Gold|Silver|Platinum|Bronze)?\s*([A-Z0-9-]+)/i);
@@ -255,21 +257,6 @@ function fleetMonthlySpend(nodes, now = Date.now()) {
   return value;
 }
 
-function sparkPath(arr, w = 220, h = 34) {
-  if (!arr.length) arr = [0, 0];
-  const max = Math.max(1, ...arr);
-  const min = Math.min(...arr);
-  const range = Math.max(1, max - min);
-  const pts = arr.map((v, i) => {
-    const x = arr.length === 1 ? 0 : i / (arr.length - 1) * w;
-    const y = h - 2 - ((v - min) / range) * (h - 5);
-    return [x, y];
-  });
-  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
-  const area = `${line} L${w},${h} L0,${h} Z`;
-  return { line, area };
-}
-
 function normalizePayload(raw) {
   if (Array.isArray(raw)) return { admin: false, nodes: raw };
   if (raw && Array.isArray(raw.nodes)) return raw;
@@ -331,44 +318,14 @@ function pushSeries(rx, tx) {
   if (state.rxSeries.length > 60) state.rxSeries.shift();
   if (state.txSeries.length > 60) state.txSeries.shift();
 }
-function pushNodeSeries(nodes) {
-  const seen = new Set();
-  for (const node of nodes || []) {
-    const id = Number(node.id);
-    seen.add(id);
-    const m = node.metrics;
-    if (!m) continue;
-    const memTotal = Number(m.mem_total || node.mem_total || 0);
-    const diskTotal = Number(m.disk_total || node.disk_total || 0);
-    const sample = {
-      cpu: clamp(Number(m.cpu || 0)),
-      mem: memTotal ? clamp(Number(m.mem_used || 0) / memTotal * 100) : 0,
-      disk: diskTotal ? clamp(Number(m.disk_used || 0) / diskTotal * 100) : 0,
-    };
-    const series = state.nodeSeries.get(id) || { cpu: [], mem: [], disk: [] };
-    for (const key of ['cpu','mem','disk']) {
-      series[key].push(sample[key]);
-      if (series[key].length > 20) series[key].shift();
-    }
-    state.nodeSeries.set(id, series);
-  }
-  // Drop histories for nodes removed from the panel.
-  for (const id of state.nodeSeries.keys()) if (!seen.has(id)) state.nodeSeries.delete(id);
-}
-function miniTrend(values) {
-  // Keep the SVG node present from the first sample onward.  A stable DOM shape
-  // lets the live patcher update only the path attribute instead of inserting or
-  // removing children, which is important while nearby text is selected.
-  const line = values && values.length >= 2 ? sparkPath(values, 38, 14).line : '';
-  return `<svg class="metric-spark" viewBox="0 0 38 14" preserveAspectRatio="none" aria-hidden="true"><path d="${line}"/></svg>`;
-}
-function metricBlock(label, value, detail, trend=[]) {
-  const c = metricClass(value);
+function metricBlock(label, value, detail, live = true) {
+  const c = live ? metricClass(value) : '';
+  if (!live) value = 0;
   const detailHtml = Array.isArray(detail)
     ? `<div class="metric-detail" title="${escapeHtml(`Load Average · 1 / 5 / 15 分钟：${detail.join(' / ')}`)}">负载 ${escapeHtml(detail[0])}</div>`
     : `<div class="metric-detail">${escapeHtml(detail)}</div>`;
   return `<div class="metric ${c}">
-    <div class="metric-top"><span>${label}</span><span class="metric-value">${miniTrend(trend)}<strong>${pct(value)}</strong></span></div>
+    <div class="metric-top"><span>${label}</span><span class="metric-value"><strong>${live ? pct(value) : '—'}</strong></span></div>
     <div class="progress"><span style="width:${clamp(value)}%"></span></div>
     ${detailHtml}
   </div>`;
@@ -478,8 +435,9 @@ function latencyBlock(node) {
   const rows = view.rows.map(line => {
     const st = latencyStats(line);
     const value = st.latest === null ? '超时' : `${Math.round(st.latest)} ms`;
+    const valueHtml = st.latest === null ? '超时' : `${Math.round(st.latest)}<span class="ms-unit">ms</span>`;
     const title = `${line.name} · 最新 ${value}${st.median !== null ? ` · 1 小时中位数 ${Math.round(st.median)} ms` : ''}${line.loss > 0 ? ` · 丢包 ${formatNumber(line.loss, 2)}%` : ''}`;
-    return `<div class="lat-row ${st.tone}" title="${escapeHtml(title)}"><span class="lat-name">${escapeHtml(line.name)}</span><span class="lat-value">${escapeHtml(value)}</span>${latencySpark(line, endTs)}<span class="lat-loss ${st.lossTone}">${escapeHtml(lossText(line.loss))}</span></div>`;
+    return `<div class="lat-row ${st.tone}" title="${escapeHtml(title)}"><span class="lat-name">${escapeHtml(line.name)}</span><span class="lat-value">${valueHtml}</span>${latencySpark(line, endTs)}<span class="lat-loss ${st.lossTone}">${escapeHtml(lossText(line.loss))}</span></div>`;
   }).join('');
   return `<div class="latency${stale ? ' is-stale' : ''}"${stale ? ' title="延迟数据未能刷新，稍后重试"' : ''}>${rows}</div>`;
 }
@@ -492,7 +450,7 @@ function latencyCell(node) {
     const tone = st.tone || st.lossTone;
     return `<span class="lat-v ${tone}" title="${escapeHtml(`${line.name}${line.loss > 0 ? ` · 丢包 ${formatNumber(line.loss, 2)}%` : ''}`)}">${escapeHtml(value)}</span>`;
   });
-  return `<span class="lat-cell${view.entry.stale ? ' is-stale' : ''}">${parts.join('<span class="lat-sep">/</span>')}<span class="lat-unit">ms</span></span>`;
+  return `<span class="lat-cell${view.entry.stale ? ' is-stale' : ''}">${parts.join('<span class="lat-sep">/</span>')}${view.rows.some(l => latencyStats(l).latest !== null) ? '<span class="lat-unit">ms</span>' : ''}</span>`;
 }
 
 function nodeCard(n) {
@@ -505,26 +463,26 @@ function nodeCard(n) {
   const diskUsed = Number(m.disk_used || 0);
   const diskPct = diskTotal ? diskUsed / diskTotal * 100 : 0;
   const up = Number(m.net_tx || 0), down = Number(m.net_rx || 0);
+  const live = !!n.online && !!n.metrics;
   const meta = [region(n), shortOS(n.os), shortCpuName(n.cpu_name)].filter(Boolean).join(' · ');
   const status = n.online ? `运行 ${duration(m.uptime)}` : `离线${n.last_seen ? ` · ${new Date(n.last_seen * 1000).toLocaleString('zh-CN', {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit'})}` : ''}`;
   const sysTitle = [n.os, n.cpu_name, n.virt && n.virt !== 'none' ? String(n.virt).toUpperCase() : '', n.arch].filter(Boolean).join(' · ');
-  const trends = state.nodeSeries.get(Number(n.id)) || { cpu: [], mem: [], disk: [] };
   const changed = state.statusChanged.has(Number(n.id)) ? ' status-changed' : '';
   return `<article class="node-card ${nodeSeverity(n)}${changed}" data-node-id="${Number(n.id)}">
     <div class="node-head">
-      <a class="node-title" href="/node/${Number(n.id)}">${escapeHtml(n.name || `Node ${n.id}`)}</a>
+      <a class="node-title" href="/node/${Number(n.id)}" title="${escapeHtml(n.name || '')}">${escapeHtml(n.name || `Node ${n.id}`)}</a>
       <div class="node-status">${escapeHtml(status)}</div>
     </div>
     <div class="node-meta"${sysTitle ? ` title="${escapeHtml(sysTitle)}"` : ''}>${escapeHtml(meta)}</div>
     <div class="metrics">
-      ${metricBlock(`CPU ${n.cpu_cores || 0} 核`, cpu, (m.load || [0,0,0]).map(x => Number(x || 0).toFixed(2)), trends.cpu)}
-      ${metricBlock('内存', memPct, `${bytes(memUsed, 2)} / ${bytes(memTotal, 2)}`, trends.mem)}
-      ${metricBlock('硬盘', diskPct, `${bytes(diskUsed, 2)} / ${bytes(diskTotal, 2)}`, trends.disk)}
+      ${metricBlock(`CPU ${n.cpu_cores || 0} 核`, cpu, live ? (m.load || [0,0,0]).map(x => Number(x || 0).toFixed(2)) : '负载 —', live)}
+      ${metricBlock('内存', memPct, `${live ? bytes(memUsed, 2) : '—'} / ${bytes(memTotal, 2)}`, live)}
+      ${metricBlock('硬盘', diskPct, `${live ? bytes(diskUsed, 2) : '—'} / ${bytes(diskTotal, 2)}`, live)}
     </div>
     <div class="network">
       <div class="net-live">
-        <span class="net-rate" title="实时下载"><span class="net-icon">${icon('arrowDown')}</span>${rate(down)}</span>
-        <span class="net-rate" title="实时上传"><span class="net-icon">${icon('arrowUp')}</span>${rate(up)}</span>
+        <span class="net-rate" title="实时下载"><span class="net-icon">${icon('arrowDown')}</span>${live ? rate(down) : '—'}</span>
+        <span class="net-rate" title="实时上传"><span class="net-icon">${icon('arrowUp')}</span>${live ? rate(up) : '—'}</span>
       </div>
       <div class="net-volume">
         <span title="${escapeHtml(`今日 下载 ${bytes(n.day_rx || 0)} · 上传 ${bytes(n.day_tx || 0)}`)}">今日 ${bytesShort(n.day_rx || 0)} / ${bytesShort(n.day_tx || 0)}</span>
@@ -532,7 +490,7 @@ function nodeCard(n) {
       </div>
     </div>
     ${latencyBlock(n)}
-    <div class="node-extra">${billingMeta(n)}${trafficQuotaMeta(n)}</div>
+    ${billingMeta(n) || trafficQuotaMeta(n) ? `<div class="node-extra">${billingMeta(n)}${trafficQuotaMeta(n)}</div>` : ''}
   </article>`;
 }
 
@@ -552,13 +510,15 @@ function nodeListRow(n) {
   const expClass = exp?.cls ? ` ${exp.cls}` : '';
   const dayTraffic = `↓ ${bytes(n.day_rx || 0)} · ↑ ${bytes(n.day_tx || 0)}`;
   const live = `↓ ${rate(Number(m.net_rx || 0))} · ↑ ${rate(Number(m.net_tx || 0))}`;
-  return `<tr data-node-id="${Number(n.id)}">
-    <td class="list-node"><a class="list-node-name" href="/node/${Number(n.id)}">${escapeHtml(n.name || `Node ${n.id}`)}</a><span class="list-node-meta">${escapeHtml(meta)}</span></td>
+  // Offline nodes, and online ones without a snapshot yet, have no readings to show.
+  const on = !!n.online && !!n.metrics;
+  return `<tr data-node-id="${Number(n.id)}"${n.online ? '' : ' class="is-offline"'}>
+    <td class="list-node"><a class="list-node-name" href="/node/${Number(n.id)}" title="${escapeHtml(n.name || '')}">${escapeHtml(n.name || `Node ${n.id}`)}</a><span class="list-node-meta">${escapeHtml(meta)}</span></td>
     <td><span class="list-status${statusClass}">${status}</span><span class="list-sub">${escapeHtml(uptimeText)}</span></td>
-    <td class="list-strong">${listMetric(Number(m.cpu || 0))}</td>
-    <td class="list-strong">${listMetric(mem)}</td>
-    <td class="list-strong">${listMetric(disk)}</td>
-    <td><span class="list-strong">${escapeHtml(live)}</span></td>
+    <td class="list-strong ${on ? metricClass(Number(m.cpu || 0)) : ''}">${on ? listMetric(Number(m.cpu || 0)) : '—'}</td>
+    <td class="list-strong ${on ? metricClass(mem) : ''}">${on ? listMetric(mem) : '—'}</td>
+    <td class="list-strong ${on ? metricClass(disk) : ''}">${on ? listMetric(disk) : '—'}</td>
+    <td><span class="list-strong">${on ? escapeHtml(live) : '—'}</span></td>
     ${state.configLoaded && state.config.show_latency ? `<td>${latencyCell(n)}</td>` : ''}
     <td>${escapeHtml(dayTraffic)}</td>
     <td><span class="list-expiry${expClass}">${escapeHtml(exp?.text || '∞')}</span></td>
@@ -611,7 +571,7 @@ function summaryCards(a) {
   return `<section class="summary-grid">
     <div class="summary-card" data-summary-card="nodes">
       <div class="summary-label">节点</div>
-      <div class="summary-stats">${summaryStat('在线', `${a.online} / ${a.nodes.length}`)}${summaryStat('异常', String(anomalies.count), anomalies.tone)}</div>
+      <div class="summary-stats">${summaryStat('在线', `${a.online} / ${a.nodes.length}`)}${summaryStat('异常', String(anomalies.count), anomalies.tone || 'quiet')}</div>
       <div class="summary-foot">${nodesFoot(anomalies)}</div>
     </div>
     <div class="summary-card" data-summary-card="speed">
@@ -670,7 +630,7 @@ setInterval(updateLinkStatus, 1000);
 
 function footerHtml(a) {
   const an = fleetAnomalies(a.nodes);
-  return `<footer class="footer"><div>${escapeHtml(state.me?.site_name || 'Monitor')}</div><div class="footer-status"><span>最后更新：${state.lastUpdate ? state.lastUpdate.toLocaleString('zh-CN', {hour12:false}) : '—'}</span><span style="display:flex;align-items:center;gap:6px"><i class="footer-dot ${an.count ? 'bad' : ''}"></i>${an.count ? `${an.count} 个节点异常` : '系统正常'}</span></div></footer>`;
+  return `<footer class="footer"><div>${escapeHtml(state.me?.site_name || 'Monitor')}</div><div class="footer-status"><span>最后更新：${state.lastUpdate ? state.lastUpdate.toLocaleString('zh-CN', {hour12:false}) : '—'}</span><span class="footer-state ${an.tone}">${an.count ? `<i class="footer-dot ${an.tone}"></i>${an.count} 个节点异常` : '系统正常'}</span></div></footer>`;
 }
 
 function renderList() {
@@ -732,7 +692,7 @@ function detailHeadInner(node) {
   const status = node.online ? `运行 ${duration(m.uptime)}` : `离线${seen ? ` · 最后在线 ${seen}` : ''}`;
   const virt = node.virt && node.virt !== 'none' ? String(node.virt).toUpperCase() : '';
   const meta = [region(node), shortOS(node.os), shortCpuName(node.cpu_name), virt, node.arch].filter(Boolean).join(' · ');
-  return `<div class="detail-title-row"><h1>${escapeHtml(node.name || `Node ${node.id}`)}</h1><span class="detail-status${node.online ? '' : ' is-offline'}">${escapeHtml(status)}</span></div>
+  return `<div class="detail-title-row"><h1 title="${escapeHtml(node.name || '')}">${escapeHtml(node.name || `Node ${node.id}`)}</h1><span class="detail-status${node.online ? '' : ' is-offline'}">${escapeHtml(status)}</span></div>
     <div class="detail-meta">${escapeHtml(meta)}</div>`;
 }
 
@@ -991,8 +951,9 @@ function availability(rows, step, start, end) {
   const everyMinute = fills.length > 0 && fills[Math.floor(fills.length / 2)] >= 0.9;
   const missing = [];
   rows.forEach((r, i) => {
-    const until = i + 1 < rows.length ? rows[i + 1].ts : end;
-    if (until - r.ts > tolerance) missing.push([r.ts + step, until]);
+    const tail = i + 1 >= rows.length;
+    const until = tail ? end : rows[i + 1].ts;
+    if (until - r.ts > (tail ? Math.max(tolerance, cadence * 3 + 60) : tolerance)) missing.push([r.ts + step, until]);
     const held = Number(r.minutes || 0);
     if (everyMinute && i > 0 && i < rows.length - 1 && held > 0 && held < unit) missing.push([r.ts + held * 60, r.ts + step]);
   });
@@ -1108,7 +1069,9 @@ function resourceHistory(node, data) {
     summary: summary(current('procs'), stat('平均', formatNumber(avg(procs), 0)), stat('峰值', formatNumber(peak(procs), 0))),
     at: r => formatNumber(procs(r), 0) };
 
-  return `${availability(rows, step, win.start, win.end)}<div class="chart-grid">${[cpu, mem, net, disk, conn, proc].map(chartPanel).join('')}</div>`;
+  const has = k => rows.some(r => r[k] != null);
+  const panels = [cpu, mem, net, disk, ...(has('tcp') || has('udp') ? [conn] : []), ...(has('procs') ? [proc] : [])];
+  return `${availability(rows, step, win.start, win.end)}<div class="chart-grid">${panels.map(chartPanel).join('')}</div>`;
 }
 
 function laneStats(line) {
@@ -1163,7 +1126,7 @@ function latencyHistory(data) {
   }).join('');
   return `<div class="lat-table-wrap"><table class="lat-table">
     <thead><tr><th>线路</th><th>最新</th><th title="实线表示延迟，阴影表示波动范围，底部红线表示丢包或超时">延迟趋势</th><th>平均</th><th>最低–最高</th><th>抖动</th><th>丢包</th></tr></thead>
-    <tbody>${body}</tbody></table></div>`;
+    <tbody>${body}</tbody></table></div><p class="lat-legend">实线为每分钟中位数 · 阴影为波动范围 · 底部红线为丢包或超时</p>`;
 }
 
 function detailTabs() {
@@ -1446,7 +1409,6 @@ document.addEventListener('keyup', scheduleSelectionFlush, true);
 
 function render() {
   state.chartRegistry = new Map();
-  state.chartSeq = 0;
   const app = $('#app');
   const payload = state.payload;
   if (!payload) {
@@ -1461,7 +1423,7 @@ function render() {
   } else {
     body = renderList();
   }
-  app.innerHTML = `<div class="shell">${headerHtml()}<main class="page">${body}</main></div><div class="toast" id="toast"></div>`;
+  app.innerHTML = `<div class="shell">${headerHtml()}<main class="page">${body}</main></div>`;
   document.title = state.routeNodeId !== null
     ? `${sortedNodes().find(n=>Number(n.id)===Number(state.routeNodeId))?.name || ''} · ${state.me?.site_name || 'Monitor'}`
     : (state.me?.site_name || 'Monitor');
@@ -1479,11 +1441,11 @@ function bindGlobal() {
     goHome();
   }));
   document.querySelectorAll('[data-region]').forEach(btn => btn.addEventListener('click', () => { state.filter = btn.dataset.region; render(); }));
-  document.querySelectorAll('[data-view]').forEach(btn => btn.addEventListener('click', () => { state.view = btn.dataset.view; localStorage.setItem('quiet-noc-view', state.view); render(); }));
+  document.querySelectorAll('[data-view]').forEach(btn => btn.addEventListener('click', () => { state.view = btn.dataset.view; writePref('quiet-noc-view', state.view); render(); }));
   $('#themeToggle')?.addEventListener('click', () => {
     const current = document.documentElement.dataset.theme;
     state.theme = current === 'dark' ? 'light' : 'dark';
-    localStorage.setItem('quiet-noc-theme', state.theme);
+    writePref('quiet-noc-theme', state.theme);
     applyTheme(); render();
   });
 }
@@ -1623,7 +1585,6 @@ function accept(raw) {
     if (old !== undefined && old !== Boolean(n.online)) state.statusChanged.add(Number(n.id));
   }
   state.payload = payload;
-  pushNodeSeries(payload.nodes || []);
   const a = aggregate();
   pushSeries(a.liveRx, a.liveTx);
   state.lastUpdate = new Date();
@@ -1658,7 +1619,8 @@ async function loadThemeConfig() {
   state.config = config;
   state.configLoaded = true;
   // Full render: the list view gains or loses a column, which row patching cannot do.
-  deferOrRender();
+  // Before the first snapshot there is nothing to redraw; boot() renders next.
+  if (state.payload) deferOrRender();
   pumpLatency();
 }
 
@@ -1787,7 +1749,7 @@ async function loadExchangeRates() {
       const rates = sanitizeRates(parser(await res.json()));
       if (!rates) continue;
       state.exchangeRates = rates; state.exchangeSource = 'network'; state.exchangeUpdatedAt = Date.now();
-      localStorage.setItem(EXCHANGE_CACHE_KEY, JSON.stringify({base:'CNY',date:todayKey(),fetchedAt:state.exchangeUpdatedAt,rates}));
+      writePref(EXCHANGE_CACHE_KEY, JSON.stringify({base:'CNY',date:todayKey(),fetchedAt:state.exchangeUpdatedAt,rates}));
       patchCurrentView(); return;
     } catch (e) { console.warn('获取汇率失败:', url, e); }
   }
@@ -1799,8 +1761,7 @@ async function loadExchangeRates() {
 
 (async function boot() {
   render();
-  void loadThemeConfig();
-  await fetchMe();
+  await Promise.allSettled([fetchMe(), Promise.race([loadThemeConfig(), new Promise(r => setTimeout(r, 1500))])]);
   render();
   try { await fetchNodes(); } catch (e) {
     console.error(e);

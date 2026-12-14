@@ -24,6 +24,21 @@ jobs:
           python3 -m json.tool theme.json >/dev/null
           test -s dist/index.html
           test -s preview.png
+          node --check dist/assets/quiet-noc.js
+          node --check dist/assets/quiet-noc-boot.js
+
+      # The hub serves /assets with a one-year immutable cache, so index.html
+      # must name this release in every asset URL or visitors keep old files.
+      - name: Check asset versions
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("theme.json"))["version"])')
+          refs=$(grep -o '/assets/[^"]*' dist/index.html)
+          echo "$refs"
+          test -n "$refs"
+          if echo "$refs" | grep -v "?v=${version}\$"; then
+            echo "index.html asset URLs must end in ?v=${version}" >&2
+            exit 1
+          fi
 
       # The archive extracts directly into <themes-dir>/<short>/, matching the
       # on-disk layout expected by monitor hub.
